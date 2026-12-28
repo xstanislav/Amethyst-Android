@@ -1,0 +1,145 @@
+name: Update MobileGlues AAR
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "MobileGlues git ref (branch, tag or commit)"
+        required: false
+        type: string
+        default: main
+  # Check weekly for a newer MobileGlues state
+  # schedule:
+  #   - cron: "0 3 * * 1"
+  # repository_dispatch:
+  #   types: [mobileglues-update]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-mobileglues-aar
+  cancel-in-progress: false
+
+jobs:
+  build-aar:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      MOBILEGLUES_REF: ${{ inputs.ref || 'main' }}
+      AGP_VERSION: "9.3.1"
+      GRADLE_VERSION: "9.6.1"
+    steps:
+      - name: Checkout Amethyst
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v3
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ""
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "cmake;3.22.1" "platforms;android-36" "ndk;27.3.13750724"
+
+      - name: Checkout MobileGlues
+        uses: actions/checkout@v4
+        with:
+          repository: MobileGL-Dev/MobileGlues
+          ref: ${{ env.MOBILEGLUES_REF }}
+          path: mobileglues-src
+          submodules: false
+
+      - name: Record MobileGlues revision
+        id: mobileglues
+        working-directory: mobileglues-src
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout required MobileGlues submodules
+        working-directory: mobileglues-src
+        run: |
+          # perfetto is only used when PROFILING is enabled in CMakeLists.txt
+          git submodule update --init --depth 1 \
+            MobileGlues-cpp/3rdparty/glslang \
+            MobileGlues-cpp/3rdparty/SPIRV-Cross \
+            MobileGlues-cpp/3rdparty/xxhash \
+            MobileGlues-cpp/include/ska
+
+      - name: Prepare standalone Gradle build
+        working-directory: mobileglues-src
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MobileGlues"
+          EOF
+
+          # Upstream build.gradle.kts omits the plugin version because it is
+          # normally applied from a parent Gradle project.
+          if ! grep -q 'id("com.android.library").*version' build.gradle.kts; then
+            sed -i "s/id(\"com.android.library\")/id(\"com.android.library\") version \"$AGP_VERSION\"/" build.gradle.kts
+          fi
+
+          # Keep the LGPL license that the previously published AAR bundled.
+          mkdir -p src/main/assets/licenses
+          cp LICENSE src/main/assets/licenses/mobileglues-lgplv2.1-license.txt
+
+      - name: Build MobileGlues AAR
+        working-directory: mobileglues-src
+        run: gradle :assembleRelease --stacktrace --no-daemon
+
+      - name: Validate and update AAR
+        run: |
+          AAR="mobileglues-src/build/outputs/aar/MobileGlues-release.aar"
+          test -f "$AAR"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            unzip -l "$AAR" | grep -q "jni/$abi/libmobileglues.so" || {
+              echo "Missing libmobileglues.so for $abi"
+              exit 1
+            }
+          done
+          unzip -l "$AAR" | grep -q "assets/licenses/mobileglues-lgplv2.1-license.txt"
+          cp "$AAR" app_pojavlauncher/libs/MobileGlues-release.aar
+          rm -rf mobileglues-src
+
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: update-mobileglues-aar
+          delete-branch: true
+          commit-message: "Update MobileGlues AAR (${{ steps.mobileglues.outputs.short_sha }})"
+          title: "Update MobileGlues AAR (${{ steps.mobileglues.outputs.short_sha }})"
+          body: |
+            Automated rebuild of `libmobileglues.so` from upstream MobileGlues.
+
+            - Ref: `${{ env.MOBILEGLUES_REF }}`
+            - Commit: `${{ steps.mobileglues.outputs.sha }}`
+            - Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          add-paths: |
+            app_pojavlauncher/libs/MobileGlues-release.aar
